@@ -9,6 +9,11 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.logging.log4j.LogManager;
@@ -33,8 +38,6 @@ public class InventoryService {
 	public List<Integer> createInventory(String inputDirectoryPath,String processedDirectoryPath,String errorDirectoryPath) throws InventoryServiceException {
 		logger.trace("Entering createInventory()");
 		
-		List<Thread> threads = new ArrayList<>();
-		
 		List<Path> csvFiles = new ArrayList<>();
 		
 		int totalNumberOfFilesToProcess = 0;
@@ -50,6 +53,9 @@ public class InventoryService {
 			logger.error("Error reading input directory: {}", e.getMessage());
 			throw new InventoryServiceException(MessageConstants.ERROR_SERVICE_INPUT_DIRECTORY_READ, e, MessageConstants.ERROR_CODE_SERVICE_INPUT_DIRECTORY_READ);
 		}
+		
+		List<Future<?>> futures = new ArrayList<>();
+		ExecutorService executorService = Executors.newFixedThreadPool(5);
 		
 		for (Path file: csvFiles) {
 			
@@ -99,15 +105,23 @@ public class InventoryService {
 				}
 			};
 			
-			Thread thread = new Thread(runnable);
-			threads.add(thread);
-			thread.start();
-			
+			Future<?> future = executorService.submit(runnable);
+			futures.add(future);
 		}
 		
-		waitForAllThreadsToComplete(threads);
+		executorService.shutdown();
 		
-		generateReportOfThreadsUsage(totalNumberOfFilesToProcess, threads);
+		try {
+			if (!executorService.awaitTermination(1, TimeUnit.HOURS)) {
+				logger.error("Some tasks did not complete within 1 hour.");
+				executorService.shutdownNow();
+			}
+			
+		} catch (InterruptedException e) {
+			logger.error("Executor was interrupted",e);
+			executorService.shutdownNow();
+			Thread.currentThread().interrupt();
+		}
 		
 		if (totalNumberOfFilesToProcess==successCount.get() && totalNumberOfFilesToProcess>0) 
 			logger.info("Inventory creation successful for all {} file(s)", successCount.get());
@@ -118,11 +132,14 @@ public class InventoryService {
 		else if (successCount.get()==0)
 			logger.warn("Inventory creation completely failed");
 		
+		
+		generateReportOfThreadsUsage(totalNumberOfFilesToProcess);
+		
 		logger.trace("Exiting createInventory()");
+		
 		return List.of(totalNumberOfFilesToProcess,successCount.get());
-	}
-	
-	
+		
+		}
 	
 	//helper methods for service layer
 	private List<Path> findCsvFiles(String directoryPath) throws IOException{
@@ -172,25 +189,15 @@ public class InventoryService {
 		return inventory;
 	}
 	
-	private void waitForAllThreadsToComplete(List<Thread> threads) {
-		for (Thread thread : threads) {
-			try {
-				thread.join();
-			} catch (InterruptedException e) {
-				logger.warn("Warning: Interrupted while waiting for thread: {}",thread.getName(),e);
-			}
-		}
-	}
 	
 	private void moveFile(Path source,String destination) throws IOException {
 		Files.move(source,  Paths.get(destination).resolve(source.getFileName()),
 				StandardCopyOption.REPLACE_EXISTING);
 	}
 	
-	private void generateReportOfThreadsUsage(int totalNumberOfFilesToProcess,List<Thread> threads) {
+	private void generateReportOfThreadsUsage(int totalNumberOfFilesToProcess) {
 		logger.info("\n=== PROCESSING COMPLETE ===");
 		logger.info("Total files to process: {}",totalNumberOfFilesToProcess);
-		logger.info("Total threads created: {}",threads.size());
 		logger.info("Completed threads: {}",completedCount.get());
 		logger.info("Successfully processed threads: {}",successCount.get());
 		logger.info("Failed threads: {}",failureCount.get());
